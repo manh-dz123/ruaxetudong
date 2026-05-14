@@ -1,0 +1,357 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPAsyncWebServer.h>
+#include <ModbusMaster.h>
+#include <Firebase_ESP_Client.h>
+#include <addons/TokenHelper.h>
+#include <addons/RTDBHelper.h>
+
+// --- THÔNG TIN KẾT NỐI ---
+const char* ssid = "Bao Han";
+const char* password = "thuynguyen4567";
+
+#define FIREBASE_HOST "https://he-thong-rua-xe-tu-dong-default-rtdb.asia-southeast1.firebasedatabase.app/"
+#define FIREBASE_AUTH "CyeX2sk00uUONGUf44ExM0QFCosbgXvZVsTI5auY" 
+
+FirebaseData fbdo;
+FirebaseData fbdo_stream; // Đối tượng riêng để lắng nghe lệnh
+FirebaseAuth auth;
+FirebaseConfig config;
+unsigned long sendDataPrevMillis = 0;
+
+IPAddress local_IP(192, 168, 1, 100);
+IPAddress gateway(192, 168, 1, 1);
+IPAddress subnet(255, 255, 255, 0);
+
+#define RE_DE_PIN 4
+ModbusMaster node;
+#define SLAVE_ID 1
+
+AsyncWebServer server(80);
+
+void preTransmission(){digitalWrite(RE_DE_PIN, HIGH);}
+void postTransmission(){digitalWrite(RE_DE_PIN, LOW);}
+
+// --- HÀM XỬ LÝ LỆNH TỪ FIREBASE (ĐIỀU KHIỂN TỪ XA) ---
+void handleRemoteCommand(FirebaseStream data) {
+    String path = data.dataPath();
+    String val = data.stringData();
+    
+    if (path == "/mode") {
+        int bit = (val == "\"manual\"") ? 10 : 11;
+        node.writeSingleCoil(bit, true); delay(150); node.writeSingleCoil(bit, false);
+    } 
+    else if (path == "/pulse") {
+        int addr = (val == "\"run\"") ? 0 : 1;
+        node.writeSingleCoil(addr, true); delay(200); node.writeSingleCoil(addr, false);
+    }
+    else if (path == "/toggleM") {
+        // Cấu trúc: {"addr": 5, "state": 1}
+        FirebaseJson json;
+        json.setJsonData(val);
+        FirebaseJsonData addrData, stateData;
+        json.get(addrData, "addr");
+        json.get(stateData, "state");
+        if (addrData.success) node.writeSingleCoil(addrData.intValue, stateData.intValue == 1);
+    }
+    // Xóa lệnh sau khi thực hiện để tránh lặp lại
+    Firebase.RTDB.deleteNode(&fbdo, "/Control" + path);
+}
+
+// Nội dung HTML (Đã được sửa JS để điều khiển 2 chiều)
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE HTML><html>
+<head>
+  <meta charset="UTF-8">
+  <title>PLC Control - UTT (Global Edition)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.3.0/exceljs.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+  <style>
+    /* GIỮ NGUYÊN TOÀN BỘ CSS CỦA BẠN */
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; background: #f0f2f5; margin: 0; padding: 0; color: #333; }
+    .container { max-width: 1000px; margin: 15px auto; background: white; padding: 25px; border-radius: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.08); }
+    .header-info { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding: 0 10px; }
+    #clock-display { font-weight: bold; color: #34495e; font-size: 1.1em; background: #ecf0f1; padding: 8px 15px; border-radius: 10px; }
+    .cam-box { width: 100%; max-width: 320px; margin: 10px auto; border-radius: 15px; overflow: hidden; border: 2px solid #34495e; background: #000; position: relative; z-index: 1; }
+    #video { width: 100%; display: block; }
+    #canvas { display: none; }
+    .btn-mode, .btn, .btn-save, .btn-reset, .btn-csv, .btn-manual { transition: all 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275); cursor: pointer; outline: none; border: none; }
+    .btn-mode:active, .btn:active, .btn-save:active, .btn-reset:active, .btn-csv:active, .btn-manual:active { transform: scale(0.92); opacity: 0.8; }
+    .mode-selector { display: flex; justify-content: center; gap: 10px; margin-bottom: 20px; background: #f8f9fa; padding: 10px; border-radius: 15px; border: 1px solid #eee; }
+    .btn-mode { flex: 1; padding: 15px; border-radius: 12px; font-weight: bold; font-size: 16px; color: #7f8c8d; background: #ecf0f1; border: 2px solid transparent; display: flex; align-items: center; justify-content: center; gap: 10px; }
+    .active-man { background-color: #e67e22 !important; color: white !important; box-shadow: 0 4px 15px rgba(230,126,34,0.4); border: 2px solid #d35400 !important; }
+    .active-auto { background-color: #3498db !important; color: white !important; box-shadow: 0 4px 15px rgba(52,152,219,0.4); border: 2px solid #2980b9 !important; }
+    .indicator { width: 12px; height: 12px; border-radius: 50%; background: #bdc3c7; border: 2px solid rgba(0,0,0,0.1); }
+    .y30-on { background: #ff9f43 !important; box-shadow: 0 0 10px #ff9f43; }
+    .y31-on { background: #54a0ff !important; box-shadow: 0 0 10px #54a0ff; }
+    .status-banner { padding: 15px; border-radius: 12px; margin-bottom: 10px; color: white; font-weight: bold; font-size: 1.2em; background: #455a64; }
+    .status-on { background: #2ecc71; box-shadow: 0 4px 12px rgba(46,204,113,0.3); }
+    #device-status { color: #d35400; font-weight: 600; margin: 15px 0; font-size: 1.3em; min-height: 1.5em; }
+    .btn-group { display: flex; justify-content: center; gap: 15px; margin: 25px 0; }
+    .btn { padding: 14px 30px; border-radius: 10px; color: white; font-weight: bold; font-size: 16px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+    .grid-container { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 15px; }
+    .card { background: #fff; border: 1px solid #f0f0f0; border-radius: 15px; padding: 20px; border-top: 5px solid #3498db; }
+    .val-display { font-size: 35px; color: #27ae60; font-weight: 800; margin: 10px 0; font-variant-numeric: tabular-nums; }
+    .input-group { display: flex; justify-content: center; align-items: center; gap: 8px; }
+    input { width: 70px; text-align: center; padding: 8px; border: 2px solid #e0e0e0; border-radius: 8px; font-weight: bold; }
+    .btn-save { background: #3498db; color: white; padding: 8px 15px; border-radius: 8px; font-weight: bold; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+    .btn-reset { background: #ff7675; color: white; width: 100%; padding: 12px; border-radius: 10px; font-weight: bold; margin-top: 15px; box-shadow: 0 4px 6px rgba(255,118,117,0.2); }
+    .btn-csv { background: #218c74; color: white; padding: 14px 40px; border-radius: 10px; font-weight: bold; margin-top: 20px; }
+    .manual-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 20px; padding: 15px; background: #fff3e0; border-radius: 15px; border: 1px dashed #e67e22; }
+    .btn-manual { padding: 12px; border-radius: 8px; font-weight: bold; color: white; background: #95a5a6; border: none; cursor: pointer; transition: 0.3s; }
+    .m-active { background: #d35400 !important; box-shadow: inset 0 3px 5px rgba(0,0,0,0.2); }
+    .btn-reverse { background: #8e44ad; }
+    .price-box { background: #e3f2fd; border: 2px solid #2196f3; padding: 15px; border-radius: 15px; margin-bottom: 15px; display: flex; justify-content: center; align-items: center; gap: 20px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header-info">
+      <div style="text-align: left; display: flex; align-items: center; gap: 15px;">
+        <img src="https://utt.edu.vn/uploads/file-manager/images/Logo%20UTT_logo-40x60-xanh.png" width="100">
+        <div>
+          <h1 style="margin:0; color: #2c3e50;">HỆ THỐNG RỬA XE TỰ ĐỘNG - UTT</h1>
+          <small id="auth-status" style="color: #e74c3c; font-weight:bold;">• CHƯA ĐĂNG NHẬP</small>
+        </div>
+      </div>
+      <div id="clock-display">Đang tải thời gian...</div>
+    </div>
+    
+    <div class="price-box">
+        <label style="font-weight: bold; color: #0d47a1;">GIÁ TIỀN RỬA/XE (VNĐ): </label>
+        <input type="text" id="price-input" value="50.000" style="width: 120px; color: #d32f2f; font-weight: bold;" oninput="formatCurrency(this)">
+        <button class="btn-save" onclick="alert('Đã cập nhật giá mới!')">CẬP NHẬT GIÁ</button>
+    </div>
+
+    <div class="cam-box">
+      <video id="video" autoplay playsinline></video>
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="mode-selector">
+        <button id="btn-man" class="btn-mode" onclick="authWrapper('mode', 'manual')"><span id="indY30" class="indicator"></span> CHẾ ĐỘ MANUAL</button>
+        <button id="btn-auto" class="btn-mode" onclick="authWrapper('mode', 'auto')"><span id="indY31" class="indicator"></span> CHẾ ĐỘ AUTO</button>
+    </div>
+
+    <div class="manual-controls">
+        <div style="grid-column: 1/-1; font-weight: bold; color: #e65100; margin-bottom: 5px;">ĐIỀU KHIỂN TAY</div>
+        <button id="m5" class="btn-manual" onclick="authWrapper('toggleM', 5)">BĂNG TẢI</button>
+        <button id="m6" class="btn-manual" onclick="authWrapper('toggleM', 6)">BƠM NƯỚC</button>
+        <button id="m7" class="btn-manual" onclick="authWrapper('toggleM', 7)">XÀ PHÒNG</button>
+        <button id="m8" class="btn-manual" onclick="authWrapper('toggleM', 8)">CHÀ RỬA</button>
+        <button id="m9" class="btn-manual" onclick="authWrapper('toggleM', 9)">SẤY KHÔ</button>
+        <button id="m14" class="btn-manual btn-reverse" onclick="authWrapper('toggleM', 14)">ĐẢO CHIỀU B.TẢI</button>
+    </div>
+
+    <div id="banner" class="status-banner">HỆ THỐNG SẴN SÀNG</div>
+    <div id="device-status">Đang đợi xe...</div>
+
+    <div class="btn-group">
+        <button id="btn-run" class="btn" style="background:#2ecc71" onclick="authWrapper('pulse', 'run')">CHẠY AUTO</button>
+        <button id="btn-stop" class="btn" style="background:#e74c3c" onclick="authWrapper('pulse', 'stop')">DỪNG</button>
+    </div>
+
+    <div class="grid-container">
+      <div class="card" style="border-top-color: #e67e22;">
+          <h4>TỔNG XE</h4>
+          <div class="val-display" id="valD0">0</div>
+          <button class="btn-reset" onclick="authWrapper('reset')">XOÁ BỘ ĐẾM</button>
+      </div>
+      <div class="card"><h4>BƠM NƯỚC</h4><div class="val-display" id="valD8">0</div><div class="input-group"><input type="number" id="inD4" value="5"><button class="btn-save" onclick="authWrapper('save', 4, 'inD4')">Lưu</button></div></div>
+      <div class="card"><h4>XÀ PHÒNG</h4><div class="val-display" id="valD16">0</div><div class="input-group"><input type="number" id="inD12" value="5"><button class="btn-save" onclick="authWrapper('save', 12, 'inD12')">Lưu</button></div></div>
+      <div class="card"><h4>CHÀ RỬA</h4><div class="val-display" id="valD26">0</div><div class="input-group"><input type="number" id="inD20" value="10"><button class="btn-save" onclick="authWrapper('save', 20, 'inD20')">Lưu</button></div></div>
+      <div class="card"><h4>SẤY KHÔ</h4><div class="val-display" id="valD34">0</div><div class="input-group"><input type="number" id="inD30" value="10"><button class="btn-save" onclick="authWrapper('save', 30, 'inD30')">Lưu</button></div></div>
+    </div>
+
+    <button class="btn-csv" onclick="downloadExcelWithAuth()">TẢI BÁO CÁO EXCEL</button>
+    <p style="color: #27ae60; font-size: 0.95em; margin-top: 10px;">✓ Đã lưu xe số <span id="last-car">0</span></p>
+  </div>
+
+  <script>
+    const fbURL = "https://he-thong-rua-xe-tu-dong-default-rtdb.asia-southeast1.firebasedatabase.app/";
+    const fbAuth = "CyeX2sk00uUONGUf44ExM0QFCosbgXvZVsTI5auY";
+    let isAuthorized = false;
+    let lastStatusText = "";
+    let mStates = {5:false, 6:false, 7:false, 8:false, 9:false, 14:false};
+    let carHistory = [];
+    let wasDrying = false;
+
+    // --- HÀM GỬI LỆNH THÔNG MINH (NỘI BỘ HOẶC CLOUD) ---
+    function sendCommand(path, params, fbData) {
+      if (location.hostname === "192.168.1.100") {
+        fetch(path + "?" + params); // Dùng nội bộ
+      } else {
+        // Dùng Firebase Cloud
+        fetch(fbURL + "Control/" + fbData.key + ".json?auth=" + fbAuth, {
+          method: 'PUT',
+          body: JSON.stringify(fbData.val)
+        });
+      }
+    }
+
+    function formatCurrency(input) {
+      let value = input.value.replace(/\D/g, "");
+      input.value = value.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+    }
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      navigator.mediaDevices.getUserMedia({ video: true }).then(s => video.srcObject = s);
+    }
+
+    function updateClock() {
+      const now = new Date();
+      document.getElementById('clock-display').innerText = now.toLocaleTimeString('vi-VN') + " - " + now.toLocaleDateString('vi-VN');
+    }
+    setInterval(updateClock, 1000);
+
+    function authWrapper(action, p1, p2) {
+      if (!isAuthorized) {
+        const pass = prompt("Hãy nhập mật khẩu để điều khiển:");
+        if (pass === "1") {
+          isAuthorized = true;
+          document.getElementById('auth-status').innerText = "• ĐÃ XÁC THỰC";
+          document.getElementById('auth-status').style.color = "#2ecc71";
+        } else return;
+      }
+      if (action === 'mode') sendCommand('/setMode', 'type='+p1, {key: 'mode', val: p1});
+      else if (action === 'pulse') sendCommand('/pulse', 'target='+p1, {key: 'pulse', val: p1});
+      else if (action === 'toggleM') {
+        mStates[p1] = !mStates[p1];
+        document.getElementById('m'+p1).className = mStates[p1] ? 'btn-manual m-active' : 'btn-manual';
+        sendCommand('/holdM', 'addr='+p1+'&state='+(mStates[p1]?1:0), {key: 'toggleM', val: {addr: p1, state: mStates[p1]?1:0}});
+      }
+      else if (action === 'save') fetch('/setReg?addr=' + p1 + '&val=' + document.getElementById(p2).value);
+      else if (action === 'reset') if(confirm("Xoá bộ đếm?")) fetch('/setReg?addr=0&val=0');
+    }
+
+    // --- HÀM CẬP NHẬT DỮ LIỆU ---
+    function updateUI(data) {
+        const d = data;
+        document.getElementById('valD0').innerText = d.d0;
+        document.getElementById('last-car').innerText = d.d0;
+        document.getElementById('valD8').innerText = d.d8;
+        document.getElementById('valD16').innerText = d.d16;
+        document.getElementById('valD26').innerText = d.d26;
+        document.getElementById('valD34').innerText = d.d34;
+        
+        const btnMan = document.getElementById('btn-man'), btnAuto = document.getElementById('btn-auto');
+        if(d.d50 == 1) { btnMan.classList.add('active-man'); btnAuto.classList.remove('active-auto'); }
+        else if(d.d50 == 2) { btnAuto.classList.add('active-auto'); btnMan.classList.remove('active-man'); }
+
+        let b = document.getElementById('banner');
+        if(d.d45 == 1) { b.innerText="HỆ THỐNG ĐANG CHẠY"; b.className="status-banner status-on"; }
+        else { b.innerText="HỆ THỐNG SẴN SÀNG"; b.className="status-banner"; }
+
+        let st = ["IDLE - Đang đợi xe", "🌊 ĐANG BƠM NƯỚC...", "🧼 ĐANG PHUN XÀ PHÒNG...", "🔄 ĐANG CHÀ RỬA XE...", "💨 ĐANG SẤY KHÔ XE...", "✅ HOÀN THÀNH RỬA XE!"];
+        document.getElementById('device-status').innerText = st[d.d46] || st[0];
+        
+        if (wasDrying && (d.d46 == 5 || d.d46 == 0)) {
+            canvas.width = 320; canvas.height = 240;
+            canvas.getContext('2d').drawImage(video, 0, 0, 320, 240);
+            carHistory.push({date: new Date().toLocaleDateString('vi-VN'), time: new Date().toLocaleTimeString('vi-VN'), status: "Xong", price: document.getElementById('price-input').value, img: canvas.toDataURL('image/jpeg',0.5)});
+        }
+        wasDrying = (d.d46 == 4);
+    }
+
+    // Tự động chọn nguồn dữ liệu (Local JSON hoặc Firebase)
+    setInterval(() => {
+      if (location.hostname === "192.168.1.100") {
+        fetch('/readFast').then(r => r.json()).then(data => {
+            let formatted = {};
+            data.d.forEach((v, i) => formatted['d'+i] = v);
+            updateUI(formatted);
+        });
+      } else {
+        fetch(fbURL + "Status.json?auth=" + fbAuth).then(r => r.json()).then(data => updateUI(data));
+      }
+    }, 1000);
+
+    async function downloadExcel() {
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Báo cáo');
+      worksheet.columns = [{header:'STT',key:'id'},{header:'Ngày',key:'date'},{header:'Giờ',key:'time'},{header:'Giá',key:'price'},{header:'Ảnh',key:'img',width:40}];
+      carHistory.forEach((item, i) => {
+        const row = worksheet.addRow({id:i+1, date:item.date, time:item.time, price:item.price});
+        if(item.img) {
+          const imgId = workbook.addImage({base64: item.img, extension: 'jpeg'});
+          worksheet.addImage(imgId, {tl:{col:4, row:i+1}, ext:{width:200, height:100}});
+          worksheet.getRow(i+2).height = 80;
+        }
+      });
+      saveAs(new Blob([await workbook.xlsx.writeBuffer()]), "Bao_Cao_UTT.xlsx");
+    }
+  </script>
+</body>
+</html>)rawliteral";
+
+void setup() {
+    Serial.begin(115200);
+    pinMode(RE_DE_PIN, OUTPUT);
+    WiFi.config(local_IP, gateway, subnet);
+    WiFi.begin(ssid, password);
+    while (WiFi.status() != WL_CONNECTED) delay(500);
+    
+    config.host = FIREBASE_HOST;
+    config.signer.tokens.legacy_token = FIREBASE_AUTH;
+    Firebase.begin(&config, &auth);
+    Firebase.reconnectWiFi(true);
+
+    // BẮT ĐẦU LẮNG NGHE LỆNH TỪ FIREBASE
+    if (Firebase.ready()) {
+        Firebase.RTDB.beginStream(&fbdo_stream, "/Control");
+        Firebase.RTDB.setStreamCallback(&fbdo_stream, handleRemoteCommand, [](bool timeout){});
+    }
+
+    Serial2.begin(9600, SERIAL_8N1, 16, 17);
+    node.begin(SLAVE_ID, Serial2);
+    node.preTransmission(preTransmission);
+    node.postTransmission(postTransmission);
+
+    server.on("/readFast", HTTP_GET, [](AsyncWebServerRequest *request){
+        uint8_t result = node.readHoldingRegisters(0, 51);
+        String json = "{ \"d\":[";
+        if (result == node.ku8MBSuccess) {
+            for(int i=0; i<51; i++) json += String(node.getResponseBuffer(i)) + (i < 50 ? "," : "");
+            json += "] }";
+        } else json = "{ \"error\": true }";
+        request->send(200, "application/json", json);
+    });
+
+    server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){ request->send_P(200, "text/html", index_html); });
+    
+    // Các endpoint cũ giữ nguyên hoàn toàn
+    server.on("/setMode", HTTP_GET, [](AsyncWebServerRequest *request){
+        int bit = (request->getParam("type")->value() == "manual") ? 10 : 11;
+        node.writeSingleCoil(bit, true); delay(150); node.writeSingleCoil(bit, false);
+        request->send(200, "text/plain", "OK");
+    });
+    server.on("/holdM", HTTP_GET, [](AsyncWebServerRequest *request){
+        node.writeSingleCoil(request->getParam("addr")->value().toInt(), request->getParam("state")->value().toInt() == 1);
+        request->send(200, "text/plain", "OK");
+    });
+    server.on("/pulse", HTTP_GET, [](AsyncWebServerRequest *request){
+        int addr = (request->getParam("target")->value() == "run") ? 0 : 1;
+        node.writeSingleCoil(addr, true); delay(200); node.writeSingleCoil(addr, false);
+        request->send(200, "text/plain", "OK");
+    });
+    server.on("/setReg", HTTP_GET, [](AsyncWebServerRequest *request){
+        node.writeSingleRegister(request->getParam("addr")->value().toInt(), request->getParam("val")->value().toInt());
+        request->send(200, "text/plain", "OK");
+    });
+
+    server.begin();
+}
+
+void loop() {
+    if (Firebase.ready() && (millis() - sendDataPrevMillis > 2000)) {
+        sendDataPrevMillis = millis();
+        if (node.readHoldingRegisters(0, 51) == node.ku8MBSuccess) {
+            FirebaseJson json;
+            for(int i=0; i<51; i++) json.set("d" + String(i), node.getResponseBuffer(i));
+            Firebase.RTDB.setJSON(&fbdo, "/Status", &json);
+        }
+    }
+}
